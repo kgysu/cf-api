@@ -38,11 +38,15 @@ func main() {
 
 func run() error {
 	tbcFlag := flag.Bool("tbc", false, "enable for TBC version of the game")
+	foreverFlag := flag.Bool("forever", false, "enable for Forever version of the game")
 	// gameVersionFlag := flag.String("version", "67408", "specify game version, default classic, classic tbc=73246")
 	flag.Parse()
 	gameVersion := "67408"
 	if *tbcFlag {
 		gameVersion = "73246"
+	}
+	if *foreverFlag {
+		gameVersion = "88568"
 	}
 	fmt.Println("downloading for game version:", gameVersion)
 
