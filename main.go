@@ -39,16 +39,23 @@ func main() {
 func run() error {
 	tbcFlag := flag.Bool("tbc", false, "enable for TBC version of the game")
 	foreverFlag := flag.Bool("forever", false, "enable for Forever version of the game")
-	// gameVersionFlag := flag.String("version", "67408", "specify game version, default classic, classic tbc=73246")
+	classicFlag := flag.Bool("classic", false, "enable for Classic version of the game")
 	flag.Parse()
-	gameVersion := "67408"
+	gameVersionName := "forever"
+	gameVersion := "88568"
 	if *tbcFlag {
 		gameVersion = "73246"
+		gameVersionName = "tbc"
 	}
 	if *foreverFlag {
 		gameVersion = "88568"
+		gameVersionName = "forever"
 	}
-	fmt.Println("downloading for game version:", gameVersion)
+	if *classicFlag {
+		gameVersion = "67408"
+		gameVersionName = "classic"
+	}
+	fmt.Println("downloading for game version:", gameVersion, gameVersionName)
 
 	apiKey = os.Getenv("CF_API_KEY")
 	if apiKey == "" {
@@ -89,7 +96,7 @@ func run() error {
 		return err
 	}
 
-	for _, url := range urls {
+	for i, url := range urls {
 		if url == "" {
 			continue
 		}
@@ -100,20 +107,21 @@ func run() error {
 		}
 
 		fmt.Println("load", "from:", url)
-		err := downloadFile(url, "addon.zip")
+		tmpZip := fmt.Sprintf("addon-%d.zip", i)
+		err := downloadFile(url, tmpZip)
 		if err != nil {
 			slog.Error(err.Error())
 			continue
 		}
 
-		err = extractZip("addon.zip")
+		err = extractZip(tmpZip)
 		if err != nil {
 			slog.Error(err.Error())
 			continue
 		}
 
 		lockContent = fmt.Sprintf("%s\n%s", lockContent, url)
-		cleanupArchive("addon.zip")
+		cleanupArchive(tmpZip)
 		fmt.Println("done")
 		fmt.Println()
 	}
@@ -153,8 +161,7 @@ func getDonwloadUrls(ids []int, gameVersion string) ([]string, []string, error) 
 		}
 		time.Sleep(100 * time.Millisecond)
 
-		req, err := http.NewRequest("GET", fmt.Sprintf("https://api.curseforge.com/v1/mods/%d/files?gameVersionTypeId=%s", id, gameVersion),
-			nil)
+		req, err := http.NewRequest("GET", fmt.Sprintf("https://api.curseforge.com/v1/mods/%d/files?gameVersionTypeId=%s", id, gameVersion), nil)
 		if err != nil {
 			slog.Error("new req err", "err", err)
 			return []string{}, failed, err
@@ -284,6 +291,11 @@ func extractZip(filename string) error {
 		return fmt.Errorf("failed to get current working directory: %w", err)
 	}
 
+	destDir, err = filepath.Abs(destDir)
+	if err != nil {
+		return fmt.Errorf("failed to resolve destination directory: %w", err)
+	}
+
 	r, err := zip.OpenReader(filename)
 	if err != nil {
 		return fmt.Errorf("failed to open zip file: %w", err)
@@ -291,51 +303,109 @@ func extractZip(filename string) error {
 	defer r.Close()
 
 	for _, f := range r.File {
-		targetPath := filepath.Join(destDir, f.Name)
 
-		// --- Zip Slip protection ---
-		if !strings.HasPrefix(
-			targetPath,
-			filepath.Clean(destDir)+string(os.PathSeparator),
-		) {
+		// Normalize Windows-style ZIP paths.
+		zipPath := strings.ReplaceAll(f.Name, "\\", "/")
+
+		// Convert ZIP path to OS-specific path.
+		targetPath := filepath.Join(destDir, filepath.FromSlash(zipPath))
+
+		// ZIP Slip protection.
+		relPath, err := filepath.Rel(destDir, targetPath)
+		if err != nil {
+			return fmt.Errorf("failed to resolve zip path: %w", err)
+		}
+
+		if relPath == ".." ||
+			strings.HasPrefix(relPath, ".."+string(os.PathSeparator)) ||
+			filepath.IsAbs(relPath) {
 			return fmt.Errorf("illegal file path in zip: %s", f.Name)
 		}
 
-		if f.FileInfo().IsDir() {
+		isDir := strings.HasSuffix(zipPath, "/") ||
+			f.FileInfo().IsDir()
+
+		// Create directories with proper permissions.
+		if isDir {
+			// if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(targetPath, 0755); err != nil {
-				return fmt.Errorf("failed to create directory: %w", err)
+				return fmt.Errorf("failed to create directory %q: %w", targetPath, err)
 			}
+
+			// Ensure directory has proper permissions,
+			// even if it already existed.
+			if err := os.Chmod(targetPath, 0755); err != nil {
+				return fmt.Errorf("failed to set directory permissions %q: %w", targetPath, err)
+			}
+
 			continue
 		}
 
-		// --- Ensure parent directory exists ---
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			return fmt.Errorf("failed to create parent directory: %w", err)
+		// Ensure parent directory exists.
+		parentDir := filepath.Dir(targetPath)
+
+		if err := os.MkdirAll(parentDir, 0755); err != nil {
+			return fmt.Errorf(
+				"failed to create parent directory %q for ZIP entry %q: %w",
+				parentDir,
+				f.Name,
+				err,
+			)
 		}
 
+		// Determine file permissions.
+		mode := f.Mode().Perm()
+
+		if mode == 0 {
+			mode = 0644
+		}
+
+		// Open ZIP entry.
 		src, err := f.Open()
 		if err != nil {
-			return fmt.Errorf("failed to open zip entry: %w", err)
+			return fmt.Errorf("failed to open ZIP entry %q: %w", f.Name, err)
 		}
 
+		if info, err := os.Stat(targetPath); err == nil && info.IsDir() {
+			return fmt.Errorf(
+				"ZIP entry %q conflicts with an existing directory",
+				f.Name,
+			)
+		}
+
+		// Create destination file.
 		dst, err := os.OpenFile(
 			targetPath,
 			os.O_WRONLY|os.O_CREATE|os.O_TRUNC,
-			f.Mode(),
+			mode,
 		)
 		if err != nil {
 			src.Close()
-			return fmt.Errorf("failed to create file from zip: %w", err)
+			return fmt.Errorf("failed to create file %q: %w", targetPath, err)
 		}
 
-		_, err = io.Copy(dst, src)
+		// Copy contents.
+		_, copyErr := io.Copy(dst, src)
 
-		// Close immediately (not deferred)
-		src.Close()
-		dst.Close()
+		// Close immediately and check errors.
+		srcErr := src.Close()
+		dstErr := dst.Close()
 
-		if err != nil {
-			return fmt.Errorf("failed to extract file: %w", err)
+		if copyErr != nil {
+			return fmt.Errorf("failed to extract file %q: %w", f.Name, copyErr)
+		}
+
+		if srcErr != nil {
+			return fmt.Errorf("failed to close ZIP entry %q: %w", f.Name, srcErr)
+		}
+
+		if dstErr != nil {
+			return fmt.Errorf("failed to close extracted file %q: %w", targetPath, dstErr)
+		}
+
+		// Explicitly apply file permissions.
+		if err := os.Chmod(targetPath, mode); err != nil {
+			return fmt.Errorf("failed to set file permissions %q: %w", targetPath, err)
 		}
 	}
 
